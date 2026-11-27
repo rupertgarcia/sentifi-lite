@@ -21,6 +21,9 @@ class ProjectOut(BaseModel):
     title: str
     description: Optional[str] = None
     created_at: datetime
+    post_count: int = 0
+    total_comments: int = 0
+    tagged_comments: int = 0
 
 
 class ScrapeRequest(BaseModel):
@@ -55,3 +58,26 @@ class PostOut(BaseModel):
     total_comments: int
     tagged_comments: int
     scraped_at: datetime
+
+
+class SentimentCounts(BaseModel):
+    positive: int = 0
+    negative: int = 0
+    neutral: int = 0
+    troll: int = 0
+    untagged: int = 0
+    tagged: int = 0
+    total: int = 0
+
+
+class PostAnalytics(SentimentCounts):
+    post_id: str
+    author_name: Optional[str] = None
+    content: Optional[str] = None
+    post_url: str
+
+
+class ProjectAnalytics(BaseModel):
+    project_id: str
+    totals: SentimentCounts
+    posts: List[PostAnalytics]

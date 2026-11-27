@@ -1,0 +1,19 @@
+
+/* ---------- Tabs + Analytics (append to index.css) ---------- */
+.tab-strip { display: flex; gap: var(--space-6); border-bottom: 1px solid var(--border); margin-bottom: var(--space-6); }
+.tab-btn { display: inline-flex; align-items: center; gap: var(--space-2); height: 44px; padding: 0 var(--space-1); background: none; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; color: var(--text-secondary); font-weight: 500; font-size: 14px; cursor: pointer; }
+.tab-btn:hover { color: var(--text-primary); }
+.tab-btn.active { color: var(--primary); border-bottom-color: var(--primary); }
+.tab-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.25); border-radius: var(--radius-sm); }
+
+.stack-bar { display: flex; width: 100%; background: var(--surface-secondary); border-radius: 9999px; overflow: hidden; }
+.stack-bar.lg { height: 16px; }
+.stack-bar.sm { height: 8px; }
+.stack-bar > span { display: block; height: 100%; }
+
+.legend { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); font-size: 13px; color: var(--text-secondary); }
+.legend li { display: inline-flex; align-items: center; gap: var(--space-2); }
+.swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; }
+
+.stat-tile { padding: var(--space-4); }
+.stat-value { font-size: 30px; font-weight: 700; letter-spacing: -0.5px; line-height: 1.2; margin: var(--space-1) 0; }

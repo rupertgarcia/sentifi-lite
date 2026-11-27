@@ -1,3 +1,5 @@
 **/venv/
 venv/
-**/venv/
+
+# Local scraper session
+backend/.fb_profile/

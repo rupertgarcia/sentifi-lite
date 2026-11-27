@@ -1,122 +1,249 @@
 import asyncio
-import uuid
+import os
+import re
+import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from playwright.async_api import async_playwright
 from app.scraper.utils import clean_text, normalize_url
 
-# Tune these selectors as needed when testing against live Facebook pages
+# Persistent browser profile: log in to Facebook ONCE in the window that opens,
+# and the session is reused on every later scrape (this is what lifts the
+# logged-out ~10 comment cap). Use a dedicated/throwaway account.
+PROFILE_DIR = Path(
+    os.getenv("SENTIFI_FB_PROFILE", str(Path(__file__).resolve().parents[2] / ".fb_profile"))
+)
+MAX_COMMENTS = int(os.getenv("SENTIFI_MAX_COMMENTS", "2000"))
+MAX_SECONDS = int(os.getenv("SENTIFI_MAX_SECONDS", "420"))
+LOGIN_WAIT_SECONDS = 180
+STALL_PASSES = 4
+
 COMMENT_ARTICLE_SELECTOR = 'div[role="article"]'
-EXPAND_BUTTON_KEYWORDS = [
-    "view more comments",
-    "view previous comments",
-    "more comments",
-    "view replies",
-    "view 1 reply",
-    "replies",
-]
+
+# "View more comments", "View 12 replies", "View all 5 replies", "3 replies",
+# "See previous comments" ...  (a bare "Reply" button does NOT match)
+EXPAND_RE = re.compile(
+    r"((view|see)\s+(all\s+|more\s+|previous\s+)?(\d[\d,]*\s+)?(more\s+|previous\s+)?(comments?|repl(y|ies)))"
+    r"|(^\d[\d,]*\s+repl(y|ies)$)",
+    re.I,
+)
+
+# UI chrome lines inside a comment article that are not comment text
+NOISE_RE = re.compile(
+    r"^(like|reply|share|edited|author|top fan|follow|following|hide|see translation|"
+    r"most relevant|just now|·|\d+|\d+\s*(s|m|h|d|w|y|sec|secs|min|mins|hr|hrs|wk|wks)|"
+    r"view \d+ repl(y|ies)|write a (public )?(comment|reply).*)$",
+    re.I,
+)
+
+_EXTRACT_JS = """
+() => {
+  const arts = Array.from(document.querySelectorAll('div[role="article"]'));
+  const index = new Map(arts.map((a, i) => [a, i]));
+  return arts.map((el, i) => {
+    let own = el.innerText || "";
+    for (const child of el.querySelectorAll('div[role="article"]')) {
+      const t = child.innerText;
+      if (t) own = own.replace(t, "");
+    }
+    const parentEl = el.parentElement ? el.parentElement.closest('div[role="article"]') : null;
+    return {
+      i,
+      text: own,
+      aria: el.getAttribute("aria-label") || "",
+      parent: parentEl ? index.get(parentEl) : null,
+    };
+  });
+}
+"""
 
 
-async def _click_expanders(page, max_clicks: int = 15) -> None:
-    for _ in range(max_clicks):
-        clicked = False
-        buttons = page.locator('div[role="button"], span[role="button"]')
-        count = await buttons.count()
-        for i in range(min(count, 60)):
-            btn = buttons.nth(i)
-            try:
-                label = (await btn.inner_text(timeout=500)).strip().lower()
-                if any(kw in label for kw in EXPAND_BUTTON_KEYWORDS):
-                    await btn.scroll_into_view_if_needed(timeout=1000)
-                    await btn.click(timeout=1000)
-                    await asyncio.sleep(0.8)
-                    clicked = True
-                    break
-            except Exception:
+async def _login_wall(page) -> bool:
+    try:
+        return await page.locator('input[name="pass"]:visible').count() > 0
+    except Exception:
+        return False
+
+
+async def _ensure_logged_in(page, url: str, headless: bool) -> None:
+    if not await _login_wall(page):
+        return
+    if headless:
+        print("[scraper] Login wall detected in headless mode; comment count will be limited.")
+        return
+    print(f"[scraper] Not logged in. Log in to Facebook in the open window (waiting up to {LOGIN_WAIT_SECONDS}s)...")
+    deadline = time.monotonic() + LOGIN_WAIT_SECONDS
+    while time.monotonic() < deadline:
+        await asyncio.sleep(2)
+        if not await _login_wall(page):
+            await asyncio.sleep(2)
+            await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            await asyncio.sleep(3)
+            return
+    print("[scraper] Login not completed; continuing logged out.")
+
+
+async def _select_all_comments(page) -> None:
+    """Switch the sort from 'Most relevant' to 'All comments' (best effort)."""
+    try:
+        trigger = page.locator(
+            'div[role="button"]:has-text("Most relevant"), div[role="button"]:has-text("Top comments")'
+        ).first
+        if await trigger.count():
+            await trigger.click(timeout=2000)
+            await asyncio.sleep(0.8)
+            option = page.locator('div[role="menuitem"]:has-text("All comments")').first
+            if await option.count():
+                await option.click(timeout=2000)
+                await asyncio.sleep(1.5)
+    except Exception:
+        pass
+
+
+async def _click_all_expanders(page, per_pass: int = 30) -> int:
+    """Click every visible expander (comments AND replies) in one pass."""
+    clicked = 0
+    loc = page.locator('div[role="button"], span[role="button"]').filter(has_text=EXPAND_RE)
+    try:
+        n = min(await loc.count(), per_pass)
+    except Exception:
+        return 0
+    for i in range(n):
+        btn = loc.nth(i)
+        try:
+            label = (await btn.inner_text(timeout=500)).strip()
+            if len(label) > 60 or not EXPAND_RE.search(label):
                 continue
-        if not clicked:
+            await btn.scroll_into_view_if_needed(timeout=1000)
+            await btn.click(timeout=1500)
+            clicked += 1
+            await asyncio.sleep(0.4)
+        except Exception:
+            continue
+    return clicked
+
+
+async def _scroll(page) -> None:
+    # The wheel scrolls whichever element is under the cursor (page or dialog).
+    try:
+        await page.mouse.move(640, 450)
+        await page.mouse.wheel(0, 2500)
+    except Exception:
+        pass
+
+
+async def _expand_everything(page, max_comments: int, max_seconds: int) -> None:
+    articles = page.locator(COMMENT_ARTICLE_SELECTOR)
+    await _select_all_comments(page)
+
+    start = time.monotonic()
+    last_n = -1
+    stall = 0
+    while time.monotonic() - start < max_seconds:
+        clicked = await _click_all_expanders(page)
+        await _scroll(page)
+        await asyncio.sleep(1.2)
+
+        n = await articles.count()
+        if max_comments and n - 1 >= max_comments:
             break
+        if clicked == 0 and n == last_n:
+            stall += 1
+            if stall >= STALL_PASSES:
+                break
+        else:
+            stall = 0
+        last_n = n
 
 
-async def scrape_facebook_post(post_url: str, headless: bool = False) -> Dict[str, Any]:
+def _parse_lines(text: str) -> List[str]:
+    lines = [clean_text(l) for l in (text or "").splitlines()]
+    return [l for l in lines if l and not NOISE_RE.match(l)]
+
+
+async def scrape_facebook_post(
+    post_url: str,
+    headless: bool = False,
+    max_comments: int = MAX_COMMENTS,
+    max_seconds: int = MAX_SECONDS,
+) -> Dict[str, Any]:
     """
     Scrapes a Facebook post and its text-only comments/replies.
-    Set headless=False locally if you need to log in or inspect how Facebook renders the page.
+    Uses a persistent profile so a one-time manual login is reused.
     """
     normalized_url = normalize_url(post_url)
-    comments_out: List[Dict[str, Optional[str]]] = []
+    PROFILE_DIR.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=headless)
-        context = await browser.new_context(
+        context = await p.chromium.launch_persistent_context(
+            str(PROFILE_DIR),
+            headless=headless,
             viewport={"width": 1280, "height": 900},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
         )
-        page = await context.new_page()
-        await page.goto(normalized_url, wait_until="domcontentloaded", timeout=45000)
-        await asyncio.sleep(3)
+        try:
+            page = context.pages[0] if context.pages else await context.new_page()
+            await page.goto(normalized_url, wait_until="domcontentloaded", timeout=45000)
+            await asyncio.sleep(3)
+            await _ensure_logged_in(page, normalized_url, headless)
 
-        await _click_expanders(page)
+            await _expand_everything(page, max_comments, max_seconds)
+            raw = await page.evaluate(_EXTRACT_JS)
+            print(f"[scraper] url={page.url} articles={len(raw)}")
+        finally:
+            await context.close()
 
-        # Extract post content if available
-        post_text: Optional[str] = None
-        articles = page.locator(COMMENT_ARTICLE_SELECTOR)
-        article_count = await articles.count()
+    post_text: Optional[str] = None
+    post_author = "Facebook Post"
+    if raw:
+        head = _parse_lines(raw[0]["text"])
+        if head:
+            post_author = head[0][:255]
+        post_text = clean_text(" ".join(head)[:1000]) or None
 
-        if article_count > 0:
-            try:
-                raw_post = await articles.first.inner_text(timeout=1500)
-                post_text = clean_text(raw_post[:1000])
-            except Exception:
-                post_text = None
+    parent_of: Dict[int, Optional[int]] = {r["i"]: r["parent"] for r in raw}
+    kept: Dict[int, str] = {}
+    comments_out: List[Dict[str, Any]] = []
+    seen = set()
 
-        seen_texts = set()
-        for idx in range(1, article_count):
-            article = articles.nth(idx)
-            try:
-                aria_label = (await article.get_attribute("aria-label")) or ""
-                lines = [
-                    clean_text(line)
-                    for line in (await article.inner_text(timeout=1000)).splitlines()
-                ]
-                non_empty_lines = [line for line in lines if line]
+    for r in raw[1:]:
+        if max_comments and len(comments_out) >= max_comments:
+            break
+        lines = _parse_lines(r["text"])
+        # author + at least one body line; author-only means a media-only comment
+        if len(lines) < 2:
+            continue
+        author_name = lines[0]
+        body = clean_text(" ".join(lines[1:]))
+        if not body:
+            continue
 
-                # Skip empty or media-only (image/GIF/sticker) items with no text
-                if not non_empty_lines:
-                    continue
+        # nearest kept ancestor (skip the post article at index 0 and dropped nodes)
+        anc = parent_of.get(r["i"])
+        while anc is not None and anc != 0 and anc not in kept:
+            anc = parent_of.get(anc)
+        parent_ext = kept.get(anc) if anc not in (None, 0) else None
 
-                author_name = non_empty_lines[0] if len(non_empty_lines) > 1 else "Facebook User"
-                body_lines = non_empty_lines[1:] if len(non_empty_lines) > 1 else non_empty_lines
-                comment_body = clean_text(" ".join(body_lines))
+        key = (author_name, body, parent_ext)
+        if key in seen:
+            continue
+        seen.add(key)
 
-                if not comment_body:
-                    continue
-
-                dedupe_key = f"{author_name}:{comment_body}"
-                if dedupe_key in seen_texts:
-                    continue
-                seen_texts.add(dedupe_key)
-
-                is_reply = "reply" in aria_label.lower()
-                comments_out.append(
-                    {
-                        "external_id": str(uuid.uuid4()),
-                        "author_name": author_name[:255],
-                        "comment_text": comment_body,
-                        "is_reply": is_reply,
-                    }
-                )
-            except Exception:
-                continue
-
-        await browser.close()
+        ext_id = f"c{r['i']}"
+        kept[r["i"]] = ext_id
+        comments_out.append(
+            {
+                "external_id": ext_id,
+                "parent_external_id": parent_ext,
+                "author_name": author_name[:255],
+                "comment_text": body,
+                # aria-label fallback if the DOM gave us no nesting info
+                "is_reply": parent_ext is not None or "reply" in (r["aria"] or "").lower(),
+            }
+        )
 
     return {
         "post_url": normalized_url,
-        "author_name": "Facebook Post",
+        "author_name": post_author,
         "content": post_text,
         "comments": comments_out,
     }

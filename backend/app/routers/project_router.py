@@ -22,10 +22,18 @@ def create_project(payload: schemas.ProjectCreate, db: Session = Depends(get_db)
 
 @router.get("/{project_id}", response_model=schemas.ProjectOut)
 def get_project(project_id: str, db: Session = Depends(get_db)):
-    project = project_service.get_project_by_id(db, project_id)
+    project = project_service.get_project_with_totals(db, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     return project
+
+
+@router.get("/{project_id}/analytics", response_model=schemas.ProjectAnalytics)
+def get_project_analytics(project_id: str, db: Session = Depends(get_db)):
+    project = project_service.get_project_by_id(db, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return project_service.get_project_analytics(db, project_id)
 
 
 @router.post("/{project_id}/scrape", response_model=schemas.PostOut, status_code=status.HTTP_201_CREATED)

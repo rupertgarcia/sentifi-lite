@@ -1,19 +1,25 @@
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app import models
 
 
-def _serialize_comment(comment: models.Comment, children_map: Dict[str, List[dict]]) -> dict:
-    return {
-        "id": comment.id,
-        "post_id": comment.post_id,
-        "parent_comment_id": comment.parent_comment_id,
-        "author_name": comment.author_name,
-        "comment_text": comment.comment_text,
-        "sentiment": comment.sentiment.value if comment.sentiment else None,
-        "scraped_at": comment.scraped_at,
-        "replies": children_map.get(comment.id, []),
-    }
+def recalc_post_counts(db: Session, post_id: str) -> Tuple[int, int]:
+    """
+    Single source of truth: derive total/tagged from the comments table and
+    write them to the post row in one atomic UPDATE. Idempotent and safe under
+    concurrent requests (no read-modify-write of a Python-side counter).
+    """
+    total, tagged = (
+        db.query(func.count(models.Comment.id), func.count(models.Comment.sentiment))
+        .filter(models.Comment.post_id == post_id)
+        .one()
+    )
+    db.query(models.Post).filter(models.Post.id == post_id).update(
+        {"total_comments": total, "tagged_comments": tagged},
+        synchronize_session=False,
+    )
+    return total, tagged
 
 
 def get_nested_comments(db: Session, post_id: str) -> List[dict]:
@@ -24,24 +30,6 @@ def get_nested_comments(db: Session, post_id: str) -> List[dict]:
         .all()
     )
 
-    children_map: Dict[str, List[dict]] = {}
-    top_level: List[models.Comment] = []
-
-    for row in rows:
-        if row.parent_comment_id:
-            children_map.setdefault(row.parent_comment_id, []).append(
-                _serialize_comment(row, children_map)
-            )
-        else:
-            top_level.append(row)
-
-    # Second pass so replies attached before a parent was processed are included
-    built_children: Dict[str, List[dict]] = {}
-    for row in rows:
-        if row.parent_comment_id:
-            built_children.setdefault(row.parent_comment_id, [])
-
-    # Build recursively from bottom up using all rows
     node_lookup: Dict[str, dict] = {
         row.id: {
             "id": row.id,
@@ -76,12 +64,9 @@ def update_comment_sentiment(
     if not comment:
         return None
 
-    was_untagged = comment.sentiment is None
     comment.sentiment = sentiment
-
-    post = db.query(models.Post).filter(models.Post.id == comment.post_id).first()
-    if post and was_untagged:
-        post.tagged_comments = (post.tagged_comments or 0) + 1
+    db.flush()  # make the new value visible to the COUNT below
+    recalc_post_counts(db, comment.post_id)
 
     db.commit()
     db.refresh(comment)
